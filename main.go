@@ -1,7 +1,8 @@
 // Lernwerft PoC: write flashcards as Markdown and view them in the terminal.
 //
 // Left: list of cards (title = first H1), right: Markdown preview.
-// Keys: ↑/↓ or j/k navigate, Enter edit, n new card, q quit.
+// Keys: ↑/↓ or j/k navigate, Enter edit, n new card, Tab toggle edit/learn
+// mode, Space reveal answer (learn mode), q quit.
 package main
 
 import (
@@ -37,6 +38,8 @@ type model struct {
 	renderer *glamour.TermRenderer
 	rWidth   int
 	style    string // "dark" or "light", detected once before the program starts
+	learn    bool   // learn mode: the answer section is hidden until revealed
+	revealed bool   // learn mode: answer of the current card is shown
 }
 
 type editorDoneMsg struct {
@@ -56,6 +59,7 @@ var (
 	normalStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
 	helpStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 	headerStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("63"))
+	learnStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
 )
 
 func loadCards() ([]card, error) {
@@ -156,7 +160,11 @@ func (m *model) refreshPreview() {
 		m.preview.SetContent("Error: " + err.Error())
 		return
 	}
-	out := renderMathInMarkdown(string(data))
+	md := string(data)
+	if m.learn && !m.revealed {
+		md, _ = hideAnswer(md)
+	}
+	out := renderMathInMarkdown(md)
 	if m.renderer != nil {
 		if r, err := m.renderer.Render(out); err == nil {
 			out = r
@@ -212,15 +220,28 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "up", "k":
 			if m.cursor > 0 {
 				m.cursor--
+				m.revealed = false
 				m.refreshPreview()
 			}
 			return m, nil
 		case "down", "j":
 			if m.cursor < len(m.cards)-1 {
 				m.cursor++
+				m.revealed = false
 				m.refreshPreview()
 			}
 			return m, nil
+		case "tab":
+			m.learn = !m.learn
+			m.revealed = false
+			m.refreshPreview()
+			return m, nil
+		case " ":
+			if m.learn {
+				m.revealed = !m.revealed
+				m.refreshPreview()
+				return m, nil
+			}
 		case "enter":
 			if len(m.cards) > 0 {
 				return m, editorCmd(m.cards[m.cursor].path)
@@ -261,6 +282,11 @@ func (m model) View() string {
 	inner := lw - 2 // padding
 	var b strings.Builder
 	b.WriteString(headerStyle.Render(fmt.Sprintf("Cards (%d)", len(m.cards))))
+	if m.learn {
+		b.WriteString("  " + learnStyle.Render("LEARN"))
+	} else {
+		b.WriteString("  " + helpStyle.Render("EDIT"))
+	}
 	b.WriteString("\n\n")
 	for i, c := range m.cards {
 		line := truncate(c.title, inner-4) // padding + "▸ "
@@ -275,7 +301,10 @@ func (m model) View() string {
 	left := listStyle.Width(lw - 2).Height(h).Render(b.String())
 	right := previewStyle.Render(m.preview.View())
 
-	help := "↑/↓ select · Enter edit · n new · PgUp/PgDn scroll · q quit"
+	help := "↑/↓ select · Enter edit · n new · Tab learn mode · PgUp/PgDn scroll · q quit"
+	if m.learn {
+		help = "↑/↓ select · Space show/hide answer · Tab edit mode · Enter edit · PgUp/PgDn scroll · q quit"
+	}
 	if m.status != "" {
 		help = m.status + "  ·  " + help
 	}
