@@ -62,3 +62,26 @@ func TestInlineMathAcrossLineBreak(t *testing.T) {
 		t.Errorf("über Absatz gematcht: %q", got)
 	}
 }
+
+func TestAlignRows(t *testing.T) {
+	got := alignRows(latexToUnicode(`y &= a + b && \\ &= c \\ \text{lang:}\quad z &= d`))
+	want := []string{
+		"\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0y = a + b",
+		"\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0\u00a0 = c",
+		"lang:\u00a0\u00a0\u00a0z = d",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got\n%q\nwant\n%q", got, want)
+	}
+	if s := inlineMath(`a &= b`); s != "a = b" {
+		t.Errorf("inline: got %q", s)
+	}
+}
+
+func TestAlignRowsWithoutAmpersand(t *testing.T) {
+	got := alignRows(latexToUnicode("f(x)   = x^2\n\nf'(-2) = -4 fällt"))
+	want := []string{"f(x)\u00a0\u00a0\u00a0= x²", "f′(−2) = −4 fällt"}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Errorf("got\n%q\nwant\n%q", got, want)
+	}
+}

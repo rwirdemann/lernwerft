@@ -96,6 +96,10 @@ type latexParser struct {
 	pos int
 }
 
+// alignMark stands for an alignment point (&) in the parser output.
+// Display math aligns on it, everywhere else it is dropped.
+const alignMark = '\uE000'
+
 // latexToUnicode converts a LaTeX math expression (without $) to Unicode text.
 // "\\" becomes a line break.
 func latexToUnicode(s string) string {
@@ -139,7 +143,7 @@ func (p *latexParser) parseAtom() string {
 		return script(p.parseArg(), subMap, "_")
 	case '&':
 		p.pos++
-		return ""
+		return string(alignMark)
 	case '~':
 		p.pos++
 		return " "
@@ -176,7 +180,13 @@ func (p *latexParser) parseCommand() string {
 		switch c {
 		case '\\':
 			return "\n"
-		case ',', ':', ';', ' ':
+		case ',':
+			// A thin space next to a written space adds nothing visible.
+			if !p.eof() && p.r[p.pos] == ' ' {
+				return ""
+			}
+			return " "
+		case ':', ';', ' ':
 			return " "
 		case '!':
 			return ""
@@ -336,12 +346,9 @@ func convertMathChunk(s string) string {
 	s = displayRe.ReplaceAllStringFunc(s, func(m string) string {
 		body := displayRe.FindStringSubmatch(m)[1]
 		var rows []string
-		for _, row := range strings.Split(latexToUnicode(body), "\n") {
-			row = strings.Join(strings.Fields(row), " ")
-			if row != "" {
-				// Non-breaking spaces as indentation
-				rows = append(rows, "    "+mdSpecial.Replace(row))
-			}
+		for _, row := range alignRows(latexToUnicode(body)) {
+			// Non-breaking spaces as indentation
+			rows = append(rows, "    "+mdSpecial.Replace(row))
 		}
 		// Separate lines only by \\n (Glamour runs with WithPreservedNewLines)
 		return "\n\n" + strings.Join(rows, "\n") + "\n\n"
@@ -354,8 +361,73 @@ func convertMathChunk(s string) string {
 	})
 }
 
+// alignRows splits display math into rows and aligns the columns separated
+// by alignMark like LaTeX's aligned environment: columns alternate right- and
+// left-aligned, so "y &= a \\ &= b" puts the = signs under each other.
+// Rows without & stay left-aligned. Runs of spaces written in the source are
+// kept, so manual alignment with spaces works too. Padding and kept spaces use
+// non-breaking spaces, which Markdown does not collapse.
+func alignRows(s string) []string {
+	var table [][]string
+	var widths []int
+	for _, row := range strings.Split(s, "\n") {
+		cells := strings.Split(row, string(alignMark))
+		for i, c := range cells {
+			cells[i] = keepSpaces(strings.TrimSpace(c))
+		}
+		for len(cells) > 0 && cells[len(cells)-1] == "" {
+			cells = cells[:len(cells)-1]
+		}
+		if len(cells) == 0 {
+			continue
+		}
+		// Only cells followed by another cell are padded, so only they count.
+		for i, c := range cells[:len(cells)-1] {
+			if i == len(widths) {
+				widths = append(widths, 0)
+			}
+			widths[i] = max(widths[i], utf8.RuneCountInString(c))
+		}
+		table = append(table, cells)
+	}
+	rows := make([]string, 0, len(table))
+	for _, cells := range table {
+		var b strings.Builder
+		for i, c := range cells {
+			pad := ""
+			if i < len(cells)-1 {
+				pad = strings.Repeat("\u00a0", widths[i]-utf8.RuneCountInString(c))
+			}
+			switch {
+			case i == 0:
+			case i%2 == 1:
+				b.WriteString(" ")
+			default:
+				b.WriteString("\u00a0\u00a0")
+			}
+			if i%2 == 0 {
+				b.WriteString(pad + c) // right-aligned
+			} else {
+				b.WriteString(c + pad) // left-aligned
+			}
+		}
+		rows = append(rows, b.String())
+	}
+	return rows
+}
+
+var spaceRun = regexp.MustCompile(` {2,}`)
+
+// keepSpaces turns runs of two or more spaces into non-breaking spaces.
+func keepSpaces(s string) string {
+	return spaceRun.ReplaceAllStringFunc(s, func(m string) string {
+		return strings.Repeat("\u00a0", len(m))
+	})
+}
+
 func inlineMath(s string) string {
-	return strings.Join(strings.Fields(strings.ReplaceAll(latexToUnicode(s), "\n", " ")), " ")
+	s = strings.ReplaceAll(latexToUnicode(s), string(alignMark), "")
+	return strings.Join(strings.Fields(strings.ReplaceAll(s, "\n", " ")), " ")
 }
 
 // renderMathPlain replaces math in running text without Markdown escaping (for titles).

@@ -1,8 +1,9 @@
 // Lernwerft PoC: write flashcards as Markdown and view them in the terminal.
 //
 // Left: list of cards (title = first H1), right: Markdown preview.
-// Keys: ↑/↓ or j/k navigate, Enter edit, n new card, Tab toggle edit/learn
+// Keys: ↑/↓ or j/k navigate, e edit, a new card, Tab toggle edit/learn
 // mode, Space reveal answer (learn mode), q quit.
+// Changes to the cards directory on disk are picked up automatically.
 package main
 
 import (
@@ -36,10 +37,33 @@ type model struct {
 	preview  viewport.Model
 	status   string
 	renderer *glamour.TermRenderer
-	rWidth   int
 	style    string // "dark" or "light", detected once before the program starts
 	learn    bool   // learn mode: the answer section is hidden until revealed
 	revealed bool   // learn mode: answer of the current card is shown
+	sig      string // cardsSignature() at the last load, to detect changes
+	delPath  string // card waiting for delete confirmation (second 'd'), "" if none
+}
+
+type tickMsg struct{}
+
+const reloadInterval = time.Second
+
+func tick() tea.Cmd {
+	return tea.Tick(reloadInterval, func(time.Time) tea.Msg { return tickMsg{} })
+}
+
+// cardsSignature summarizes name, size and modification time of all cards,
+// so a changed signature means something on disk changed.
+func cardsSignature() string {
+	matches, _ := filepath.Glob(filepath.Join(cardsDir, "*.md"))
+	sort.Strings(matches)
+	var b strings.Builder
+	for _, p := range matches {
+		if fi, err := os.Stat(p); err == nil {
+			fmt.Fprintf(&b, "%s|%d|%d\n", p, fi.Size(), fi.ModTime().UnixNano())
+		}
+	}
+	return b.String()
 }
 
 type editorDoneMsg struct {
@@ -136,15 +160,14 @@ func (m *model) layout() {
 	}
 	m.preview.Width = pw
 	m.preview.Height = ph
-	if m.renderer == nil || m.rWidth != pw {
+	if m.renderer == nil {
 		r, err := glamour.NewTermRenderer(
 			glamour.WithStandardStyle(m.style),
-			glamour.WithWordWrap(pw-2),
+			glamour.WithWordWrap(0),         // no wrapping: long lines are cut off, ←/→ scrolls
 			glamour.WithPreservedNewLines(), // needed for multi-line $$ blocks
 		)
 		if err == nil {
 			m.renderer = r
-			m.rWidth = pw
 		}
 	}
 	m.refreshPreview()
@@ -152,7 +175,7 @@ func (m *model) layout() {
 
 func (m *model) refreshPreview() {
 	if len(m.cards) == 0 {
-		m.preview.SetContent("\n  No cards yet. Press 'n' to create one.")
+		m.preview.SetContent("\n  No cards yet. Press 'a' to create one.")
 		return
 	}
 	data, err := os.ReadFile(m.cards[m.cursor].path)
@@ -172,6 +195,27 @@ func (m *model) refreshPreview() {
 	}
 	m.preview.SetContent(out)
 	m.preview.GotoTop()
+	m.preview.SetXOffset(0)
+}
+
+func (m *model) currentPath() string {
+	if len(m.cards) == 0 {
+		return ""
+	}
+	return m.cards[m.cursor].path
+}
+
+// autoReload reloads the cards after a change on disk. Selection, revealed
+// answer and scroll position stay as they are where possible.
+func (m *model) autoReload() {
+	path, offset := m.currentPath(), m.preview.YOffset
+	m.reload(path)
+	if m.currentPath() == path {
+		m.preview.SetYOffset(offset)
+	} else if m.revealed {
+		m.revealed = false // selected card is gone: hide the answer of the new one
+		m.refreshPreview()
+	}
 }
 
 func (m *model) reload(selectPath string) {
@@ -181,6 +225,7 @@ func (m *model) reload(selectPath string) {
 		return
 	}
 	m.cards = cards
+	m.sig = cardsSignature()
 	if selectPath != "" {
 		for i, c := range cards {
 			if c.path == selectPath {
@@ -194,7 +239,7 @@ func (m *model) reload(selectPath string) {
 	m.refreshPreview()
 }
 
-func (m model) Init() tea.Cmd { return nil }
+func (m model) Init() tea.Cmd { return tick() }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
@@ -202,6 +247,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width, m.height = msg.Width, msg.Height
 		m.layout()
 		return m, nil
+
+	case tickMsg:
+		if cardsSignature() != m.sig {
+			m.autoReload()
+		}
+		return m, tick()
 
 	case editorDoneMsg:
 		if msg.err != nil {
@@ -214,6 +265,23 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tea.KeyMsg:
 		m.status = ""
+		if m.delPath != "" {
+			// Delete confirmation pending: 'd' confirms, any other key cancels.
+			path := m.delPath
+			m.delPath = ""
+			if msg.String() != "d" {
+				m.status = "Delete cancelled"
+				return m, nil
+			}
+			if err := os.Remove(path); err != nil {
+				m.status = "Error: " + err.Error()
+				return m, nil
+			}
+			m.revealed = false
+			m.reload("") // cursor stays on the same index -> next card
+			m.status = "Deleted: " + filepath.Base(path)
+			return m, nil
+		}
 		switch msg.String() {
 		case "q", "ctrl+c":
 			return m, tea.Quit
@@ -242,12 +310,19 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.refreshPreview()
 				return m, nil
 			}
-		case "enter":
+		case "e":
 			if len(m.cards) > 0 {
 				return m, editorCmd(m.cards[m.cursor].path)
 			}
 			return m, nil
-		case "n":
+		case "d":
+			if len(m.cards) == 0 {
+				return m, nil
+			}
+			m.delPath = m.cards[m.cursor].path
+			m.status = "Delete " + filepath.Base(m.delPath) + "? d = yes, any other key = no"
+			return m, nil
+		case "a":
 			path, err := newCard()
 			if err != nil {
 				m.status = "Error: " + err.Error()
@@ -301,9 +376,9 @@ func (m model) View() string {
 	left := listStyle.Width(lw - 2).Height(h).Render(b.String())
 	right := previewStyle.Render(m.preview.View())
 
-	help := "↑/↓ select · Enter edit · n new · Tab learn mode · PgUp/PgDn scroll · q quit"
+	help := "↑/↓ select · e edit · a new · d delete · Tab learn mode · PgUp/PgDn ←/→ scroll · q quit"
 	if m.learn {
-		help = "↑/↓ select · Space show/hide answer · Tab edit mode · Enter edit · PgUp/PgDn scroll · q quit"
+		help = "↑/↓ select · Space show/hide answer · Tab edit mode · e edit · a new · d delete · PgUp/PgDn ←/→ scroll · q quit"
 	}
 	if m.status != "" {
 		help = m.status + "  ·  " + help
@@ -322,6 +397,7 @@ func main() {
 		style = s
 	}
 	m := model{preview: viewport.New(0, 0), style: style}
+	m.preview.SetHorizontalStep(4)
 	m.reload("")
 	p := tea.NewProgram(m, tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
