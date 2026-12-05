@@ -1,4 +1,4 @@
-module lernwerft-poc
+module lernwerft
 
 go 1.27.4
 

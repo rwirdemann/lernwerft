@@ -5,10 +5,12 @@
 // mode, Space reveal answer (learn mode), q quit.
 // Subdirectories of cards/ are topics; cards are grouped by topic in the list.
 // Changes to the cards directory on disk are picked up automatically.
+// The cards directory is set with -cards (default: ./cards).
 package main
 
 import (
 	"bufio"
+	"flag"
 	"fmt"
 	"io/fs"
 	"os"
@@ -24,7 +26,8 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-const cardsDir = "cards"
+// cardsDir is the root directory of all cards, set via the -cards flag.
+var cardsDir = "cards"
 
 type card struct {
 	path  string
@@ -432,6 +435,10 @@ func (m model) View() string {
 }
 
 func main() {
+	flag.StringVar(&cardsDir, "cards", cardsDir, "directory containing the cards (subdirectories are topics)")
+	flag.Parse()
+	cardsDir = filepath.Clean(cardsDir)
+
 	// Query the background once BEFORE Bubble Tea starts. If the query runs
 	// while Bubble Tea is reading stdin, the reply never arrives -> 5 s timeout.
 	style := "light"
