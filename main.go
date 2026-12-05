@@ -3,12 +3,14 @@
 // Left: list of cards (title = first H1), right: Markdown preview.
 // Keys: ↑/↓ or j/k navigate, e edit, a new card, Tab toggle edit/learn
 // mode, Space reveal answer (learn mode), q quit.
+// Subdirectories of cards/ are topics; cards are grouped by topic in the list.
 // Changes to the cards directory on disk are picked up automatically.
 package main
 
 import (
 	"bufio"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +29,7 @@ const cardsDir = "cards"
 type card struct {
 	path  string
 	title string
+	topic string // directory relative to cardsDir, "" for cards directly in it
 }
 
 type model struct {
@@ -55,8 +58,7 @@ func tick() tea.Cmd {
 // cardsSignature summarizes name, size and modification time of all cards,
 // so a changed signature means something on disk changed.
 func cardsSignature() string {
-	matches, _ := filepath.Glob(filepath.Join(cardsDir, "*.md"))
-	sort.Strings(matches)
+	matches, _ := findCardFiles()
 	var b strings.Builder
 	for _, p := range matches {
 		if fi, err := os.Stat(p); err == nil {
@@ -84,22 +86,54 @@ var (
 	helpStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("241"))
 	headerStyle   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("63"))
 	learnStyle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
+	topicStyle    = lipgloss.NewStyle().Bold(true).Underline(true).Foreground(lipgloss.Color("110"))
 )
 
 func loadCards() ([]card, error) {
 	if err := os.MkdirAll(cardsDir, 0o755); err != nil {
 		return nil, err
 	}
-	matches, err := filepath.Glob(filepath.Join(cardsDir, "*.md"))
+	matches, err := findCardFiles()
 	if err != nil {
 		return nil, err
 	}
-	sort.Strings(matches)
 	cards := make([]card, 0, len(matches))
 	for _, p := range matches {
-		cards = append(cards, card{path: p, title: extractTitle(p)})
+		cards = append(cards, card{path: p, title: extractTitle(p), topic: topicOf(p)})
 	}
+	// Group by topic; cards without a topic come first (they get no header).
+	sort.SliceStable(cards, func(i, j int) bool { return cards[i].topic < cards[j].topic })
 	return cards, nil
+}
+
+// findCardFiles returns all *.md files below cardsDir, including
+// subdirectories, sorted by path (which groups them by topic).
+func findCardFiles() ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(cardsDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && p != cardsDir && strings.HasPrefix(d.Name(), ".") {
+			return filepath.SkipDir // skip hidden directories like .git
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".md") {
+			files = append(files, p)
+		}
+		return nil
+	})
+	sort.Strings(files)
+	return files, err
+}
+
+// topicOf returns the directory of a card relative to cardsDir, "" if the
+// card lies directly in cardsDir.
+func topicOf(path string) string {
+	rel, err := filepath.Rel(cardsDir, filepath.Dir(path))
+	if err != nil || rel == "." {
+		return ""
+	}
+	return filepath.ToSlash(rel)
 }
 
 // extractTitle returns the text of the first H1 line, otherwise the file name.
@@ -133,9 +167,10 @@ func editorCmd(path string) tea.Cmd {
 	})
 }
 
-func newCard() (string, error) {
+// newCard creates a card in the given topic directory ("" = cardsDir).
+func newCard(topic string) (string, error) {
 	name := time.Now().Format("20060102-150405") + ".md"
-	path := filepath.Join(cardsDir, name)
+	path := filepath.Join(cardsDir, filepath.FromSlash(topic), name)
 	tmpl := "# New question?\n\n## Answer\n\n"
 	return path, os.WriteFile(path, []byte(tmpl), 0o644)
 }
@@ -323,7 +358,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.status = "Delete " + filepath.Base(m.delPath) + "? d = yes, any other key = no"
 			return m, nil
 		case "a":
-			path, err := newCard()
+			topic := ""
+			if len(m.cards) > 0 {
+				topic = m.cards[m.cursor].topic // new card goes into the current topic
+			}
+			path, err := newCard(topic)
 			if err != nil {
 				m.status = "Error: " + err.Error()
 				return m, nil
@@ -364,6 +403,12 @@ func (m model) View() string {
 	}
 	b.WriteString("\n\n")
 	for i, c := range m.cards {
+		if c.topic != "" && (i == 0 || c.topic != m.cards[i-1].topic) {
+			if i > 0 {
+				b.WriteString("\n")
+			}
+			b.WriteString(topicStyle.Render(truncate(c.topic, inner)) + "\n")
+		}
 		line := truncate(c.title, inner-4) // padding + "▸ "
 		if i == m.cursor {
 			b.WriteString(selectedStyle.Render("▸ " + line))
