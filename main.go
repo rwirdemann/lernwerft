@@ -2,7 +2,9 @@
 //
 // Left: list of cards (title = first H1), right: Markdown preview.
 // Keys: ↑/↓ or j/k navigate, e edit, a new card, Tab toggle edit/learn
-// mode, Space reveal answer (learn mode), q quit.
+// mode, q quit.
+// Learn mode drills the directory of the selected card: a random due card is
+// shown, Space reveals the answer, 1–4 set the next interval (see srs.go).
 // Subdirectories of cards/ are topics; cards are grouped by topic in the list.
 // Changes to the cards directory on disk are picked up automatically.
 // The cards directory is set with -cards (default: ./cards).
@@ -36,18 +38,22 @@ type card struct {
 }
 
 type model struct {
-	cards    []card
-	cursor   int
-	width    int
-	height   int
-	preview  viewport.Model
-	status   string
-	renderer *glamour.TermRenderer
-	style    string // "dark" or "light", detected once before the program starts
-	learn    bool   // learn mode: the answer section is hidden until revealed
-	revealed bool   // learn mode: answer of the current card is shown
-	sig      string // cardsSignature() at the last load, to detect changes
-	delPath  string // card waiting for delete confirmation (second 'd'), "" if none
+	cards       []card
+	cursor      int
+	width       int
+	height      int
+	preview     viewport.Model
+	status      string
+	renderer    *glamour.TermRenderer
+	style       string // "dark" or "light", detected once before the program starts
+	learn       bool   // learn mode: drill due cards of learnDir
+	revealed    bool   // learn mode: answer of the current card is shown
+	learnDir    string // learn mode: directory being learned
+	learnPath   string // learn mode: card shown, "" if none is due
+	dueCount    int    // learn mode: due cards in learnDir (incl. the shown one)
+	curInterval string // learn mode: current interval of the shown card
+	sig         string // cardsSignature() at the last load, to detect changes
+	delPath     string // card waiting for delete confirmation (second 'd'), "" if none
 }
 
 type tickMsg struct{}
@@ -187,12 +193,15 @@ func (m *model) listWidth() int {
 }
 
 func (m *model) layout() {
-	lw := m.listWidth()
-	pw := m.width - lw - 2 // preview border
+	pw := m.width - m.listWidth() - 2 // preview border
+	ph := m.height - 4                // border + help line
+	if m.learn {
+		pw = m.width - 2  // no list
+		ph = m.height - 5 // plus header line
+	}
 	if pw < 10 {
 		pw = 10
 	}
-	ph := m.height - 4 // border + help line
 	if ph < 3 {
 		ph = 3
 	}
@@ -211,12 +220,18 @@ func (m *model) layout() {
 	m.refreshPreview()
 }
 
+const allLearnedMsg = "\n  Herzlichen Glückwunsch! Du hast alles gelernt."
+
 func (m *model) refreshPreview() {
+	if m.learn && m.learnPath == "" {
+		m.preview.SetContent(allLearnedMsg)
+		return
+	}
 	if len(m.cards) == 0 {
 		m.preview.SetContent("\n  No cards yet. Press 'a' to create one.")
 		return
 	}
-	data, err := os.ReadFile(m.cards[m.cursor].path)
+	data, err := os.ReadFile(m.currentPath())
 	if err != nil {
 		m.preview.SetContent("Error: " + err.Error())
 		return
@@ -237,6 +252,9 @@ func (m *model) refreshPreview() {
 }
 
 func (m *model) currentPath() string {
+	if m.learn {
+		return m.learnPath
+	}
 	if len(m.cards) == 0 {
 		return ""
 	}
@@ -274,7 +292,90 @@ func (m *model) reload(selectPath string) {
 	if m.cursor >= len(m.cards) {
 		m.cursor = max(0, len(m.cards)-1)
 	}
+	if m.learn && m.learnPath != "" && !m.hasCard(m.learnPath) {
+		m.pickNext() // shown card was deleted or renamed
+		return
+	}
 	m.refreshPreview()
+}
+
+func (m *model) hasCard(path string) bool {
+	for _, c := range m.cards {
+		if c.path == path {
+			return true
+		}
+	}
+	return false
+}
+
+// learnNames returns the file names of the cards directly in learnDir.
+func (m *model) learnNames() []string {
+	var names []string
+	for _, c := range m.cards {
+		if filepath.Dir(c.path) == m.learnDir {
+			names = append(names, filepath.Base(c.path))
+		}
+	}
+	return names
+}
+
+// startLearn enters learn mode for the directory of the selected card.
+func (m *model) startLearn() {
+	if len(m.cards) == 0 {
+		m.status = "No cards to learn"
+		return
+	}
+	m.learn = true
+	m.learnDir = filepath.Dir(m.cards[m.cursor].path)
+	m.layout()
+	m.pickNext()
+}
+
+// stopLearn returns to the card list with the last shown card selected.
+func (m *model) stopLearn() {
+	if m.learnPath != "" {
+		for i, c := range m.cards {
+			if c.path == m.learnPath {
+				m.cursor = i
+			}
+		}
+	}
+	m.learn, m.revealed, m.learnPath = false, false, ""
+	m.layout()
+}
+
+// pickNext shows a random due card of learnDir, or the "all learned" message.
+func (m *model) pickNext() {
+	m.revealed = false
+	m.learnPath, m.dueCount, m.curInterval = "", 0, ""
+	d, err := loadDeck(m.learnDir)
+	if err != nil {
+		m.status = "Error: " + err.Error()
+		m.refreshPreview()
+		return
+	}
+	names := m.learnNames()
+	now := time.Now()
+	m.dueCount = len(d.dueCards(names, now))
+	if n := d.pickDue(names, now); n != "" {
+		m.learnPath = filepath.Join(m.learnDir, n)
+		m.curInterval = d.States[n].Interval
+	}
+	m.refreshPreview()
+}
+
+// rate sets the next interval of the shown card and moves on.
+func (m *model) rate(i int) {
+	d, err := loadDeck(m.learnDir)
+	if err == nil {
+		d.States[filepath.Base(m.learnPath)] = cardState{Interval: intervals[i].label, Last: time.Now()}
+		err = d.save(m.learnNames())
+	}
+	if err != nil {
+		m.status = "Error: " + err.Error()
+		return
+	}
+	m.pickNext()
 }
 
 func (m model) Init() tea.Cmd { return tick() }
@@ -289,6 +390,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tickMsg:
 		if cardsSignature() != m.sig {
 			m.autoReload()
+		}
+		if m.learn && m.learnPath == "" {
+			m.pickNext() // a card may have become due meanwhile
 		}
 		return m, tick()
 
@@ -315,7 +419,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.status = "Error: " + err.Error()
 				return m, nil
 			}
-			m.revealed = false
+			if !m.learn {
+				m.revealed = false
+			}
 			m.reload("") // cursor stays on the same index -> next card
 			m.status = "Deleted: " + filepath.Base(path)
 			return m, nil
@@ -324,45 +430,54 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "q", "ctrl+c":
 			return m, tea.Quit
 		case "up", "k":
-			if m.cursor > 0 {
+			if !m.learn && m.cursor > 0 {
 				m.cursor--
 				m.revealed = false
 				m.refreshPreview()
 			}
 			return m, nil
 		case "down", "j":
-			if m.cursor < len(m.cards)-1 {
+			if !m.learn && m.cursor < len(m.cards)-1 {
 				m.cursor++
 				m.revealed = false
 				m.refreshPreview()
 			}
 			return m, nil
 		case "tab":
-			m.learn = !m.learn
-			m.revealed = false
-			m.refreshPreview()
+			if m.learn {
+				m.stopLearn()
+			} else {
+				m.startLearn()
+			}
 			return m, nil
 		case " ":
-			if m.learn {
+			if m.learn && m.learnPath != "" {
 				m.revealed = !m.revealed
 				m.refreshPreview()
 				return m, nil
 			}
+		case "1", "2", "3", "4":
+			if m.learn && m.revealed && m.learnPath != "" {
+				m.rate(int(msg.String()[0] - '1'))
+			}
+			return m, nil
 		case "e":
-			if len(m.cards) > 0 {
-				return m, editorCmd(m.cards[m.cursor].path)
+			if p := m.currentPath(); p != "" {
+				return m, editorCmd(p)
 			}
 			return m, nil
 		case "d":
-			if len(m.cards) == 0 {
+			if m.currentPath() == "" {
 				return m, nil
 			}
-			m.delPath = m.cards[m.cursor].path
+			m.delPath = m.currentPath()
 			m.status = "Delete " + filepath.Base(m.delPath) + "? d = yes, any other key = no"
 			return m, nil
 		case "a":
 			topic := ""
-			if len(m.cards) > 0 {
+			if m.learn {
+				topic = topicOf(filepath.Join(m.learnDir, "_"))
+			} else if len(m.cards) > 0 {
 				topic = m.cards[m.cursor].topic // new card goes into the current topic
 			}
 			path, err := newCard(topic)
@@ -395,15 +510,14 @@ func (m model) View() string {
 	if m.width == 0 {
 		return "Loading…"
 	}
+	if m.learn {
+		return m.learnView()
+	}
 	lw := m.listWidth()
 	inner := lw - 2 // padding
 	var b strings.Builder
 	b.WriteString(headerStyle.Render(fmt.Sprintf("Cards (%d)", len(m.cards))))
-	if m.learn {
-		b.WriteString("  " + learnStyle.Render("LEARN"))
-	} else {
-		b.WriteString("  " + helpStyle.Render("EDIT"))
-	}
+	b.WriteString("  " + helpStyle.Render("EDIT"))
 	b.WriteString("\n\n")
 	for i, c := range m.cards {
 		if c.topic != "" && (i == 0 || c.topic != m.cards[i-1].topic) {
@@ -424,14 +538,38 @@ func (m model) View() string {
 	left := listStyle.Width(lw - 2).Height(h).Render(b.String())
 	right := previewStyle.Render(m.preview.View())
 
-	help := "↑/↓ select · e edit · a new · d delete · Tab learn mode · PgUp/PgDn ←/→ scroll · q quit"
-	if m.learn {
-		help = "↑/↓ select · Space show/hide answer · Tab edit mode · e edit · a new · d delete · PgUp/PgDn ←/→ scroll · q quit"
-	}
+	help := "↑/↓ select · e edit · a new · d delete · Tab learn this topic · PgUp/PgDn ←/→ scroll · q quit"
 	if m.status != "" {
 		help = m.status + "  ·  " + help
 	}
 	return lipgloss.JoinHorizontal(lipgloss.Top, left, right) + "\n" + helpStyle.Render(help)
+}
+
+func (m model) learnView() string {
+	name := topicOf(filepath.Join(m.learnDir, "_"))
+	if name == "" {
+		name = filepath.Base(m.learnDir)
+	}
+	header := learnStyle.Render("LEARN") + "  " + headerStyle.Render(name) +
+		helpStyle.Render(fmt.Sprintf("  ·  %d due", m.dueCount))
+	if m.learnPath != "" {
+		iv := m.curInterval
+		if iv == "" {
+			iv = "new"
+		}
+		header += helpStyle.Render("  ·  interval: " + iv)
+	}
+	help := "Tab back to list · q quit"
+	switch {
+	case m.learnPath != "" && !m.revealed:
+		help = "Space show answer · e edit · d delete · Tab back to list · q quit"
+	case m.learnPath != "":
+		help = "next in: 1 = 10m · 2 = 1d · 3 = 4d · 4 = 8d  ·  Space hide · e edit · PgUp/PgDn scroll · Tab back to list"
+	}
+	if m.status != "" {
+		help = m.status + "  ·  " + help
+	}
+	return header + "\n" + previewStyle.Render(m.preview.View()) + "\n" + helpStyle.Render(help)
 }
 
 func main() {
