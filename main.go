@@ -574,8 +574,31 @@ func (m model) learnView() string {
 
 func main() {
 	flag.StringVar(&cardsDir, "cards", cardsDir, "directory containing the cards (subdirectories are topics)")
+	exportPath := flag.String("export-mochi", "", "export all cards as a Mochi import `file` (.mochi) and exit")
+	ankiPath := flag.String("export-anki", "", "export cards as an Anki text import `file` (.txt) and exit")
+	topic := flag.String("topic", "", "with -export-anki: export only this `topic`")
 	flag.Parse()
 	cardsDir = filepath.Clean(cardsDir)
+
+	if *ankiPath != "" {
+		n, err := exportAnkiFile(*ankiPath, *topic)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Exported %d cards to %s\n", n, *ankiPath)
+		return
+	}
+
+	if *exportPath != "" {
+		n, err := exportMochiFile(*exportPath)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "Error:", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Exported %d cards to %s\n", n, *exportPath)
+		return
+	}
 
 	// Query the background once BEFORE Bubble Tea starts. If the query runs
 	// while Bubble Tea is reading stdin, the reply never arrives -> 5 s timeout.

@@ -27,6 +27,30 @@ make install    # go install
 ./lernwerft -cards ~/cards  # different cards directory
 ```
 
+### Export to Mochi
+
+```sh
+./lernwerft -export-mochi cards.mochi
+```
+
+Writes all cards as a [Mochi](https://mochi.cards) import file (in Mochi:
+Import → Mochi). Every topic becomes a deck, the `## Answer` / `## Antwort`
+heading becomes the side separator `---`, and math stays as `$…$` / `$$…$$`
+(rendered by KaTeX in Mochi). Learning progress is not exported, and
+importing again creates duplicates.
+
+### Export to Anki
+
+```sh
+./lernwerft -export-anki cards.txt                          # all cards
+./lernwerft -export-anki nn.txt -topic neural-networks      # one topic
+```
+
+Writes an Anki text import file (in Anki: File → Import). Every card becomes
+a "Basic" note with the question as front and the answer as back (rendered to
+HTML), the topic becomes deck and tag, and `$…$` / `$$…$$` are converted to
+MathJax `\(…\)` / `\[…\]`. Learning progress is not exported.
+
 The color scheme (light/dark) is detected automatically and can be overridden
 with `GLAMOUR_STYLE`, e.g. `GLAMOUR_STYLE=dark`. Cards are edited with
 `$VISUAL`, falling back to `$EDITOR`, then `nvim`.

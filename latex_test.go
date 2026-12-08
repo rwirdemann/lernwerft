@@ -85,3 +85,10 @@ func TestAlignRowsWithoutAmpersand(t *testing.T) {
 		t.Errorf("got\n%q\nwant\n%q", got, want)
 	}
 }
+
+func TestLatexIgnoresEnvironments(t *testing.T) {
+	got := latexToUnicode(`\begin{aligned}y &= x\end{aligned}`)
+	if strings.Contains(got, "begin") || strings.Contains(got, "end") || strings.Contains(got, "aligned") {
+		t.Errorf("environment markers not removed: %q", got)
+	}
+}

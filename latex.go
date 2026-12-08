@@ -201,6 +201,11 @@ func (p *latexParser) parseCommand() string {
 	name := string(p.r[start:p.pos])
 
 	switch {
+	case name == "begin" || name == "end":
+		// Environments like aligned only structure the layout; rows and
+		// alignment marks are handled without them.
+		p.parseArg()
+		return ""
 	case name == "frac" || name == "dfrac" || name == "tfrac":
 		num, den := p.parseArg(), p.parseArg()
 		return wrap(num) + "/" + wrap(den)
